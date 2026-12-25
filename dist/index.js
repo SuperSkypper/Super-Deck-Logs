@@ -91,6 +91,10 @@ function FaHome (props) {
   return GenIcon({"attr":{"viewBox":"0 0 320 512"},"child":[{"tag":"path","attr":{"d":"M34.52 239.03L228.87 44.69c9.37-9.37 24.57-9.37 33.94 0l22.67 22.67c9.36 9.36 9.37 24.52.04 33.9L131.49 256l154.02 154.75c9.34 9.38 9.32 24.54-.04 33.9l-22.67 22.67c-9.37 9.37-24.57 9.37-33.94 0L34.52 272.97c-9.37-9.37-9.37-24.57 0-33.94z"},"child":[]}]})(props);
 }
 
+const UPDATE_URL = "https://github.com/SuperSkypper/Super-Deck-Logs/releases/latest/download/Super-Deck-Logs.zip";
+const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const checkForUpdate = callable("check_for_update");
+
 const getLogsDir = callable("get_logs_dir");
 const setLogsDir = callable("set_logs_dir");
 const listDirectory = callable("list_directory");
@@ -207,19 +211,58 @@ const DirectoryPickerModal = ({ startPath, closeModal, onSelect }) => {
                 SP_REACT.createElement(DFL.DialogButton, { onClick: closeModal, style: { minWidth: 0, width: "100px", padding: "8px 12px", fontSize: "13px" } }, "Cancel"),
                 SP_REACT.createElement(DFL.DialogButton, { onClick: handleSelectCurrent, style: { minWidth: 0, width: "100px", padding: "8px 12px", fontSize: "13px" } }, "Select")))));
 };
+const UpdatePanel = () => {
+  const [update, setUpdate] = SP_REACT.useState(null);
+  const [checking, setChecking] = SP_REACT.useState(false);
+  const [copyStatus, setCopyStatus] = SP_REACT.useState("");
+
+  const check = async () => {
+    setChecking(true);
+    setCopyStatus("");
+    try {
+      setUpdate(await checkForUpdate());
+    } catch {
+      setUpdate({ error: "Could not check for updates." });
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  SP_REACT.useEffect(() => {
+    void check();
+  }, []);
+
+  const copyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(UPDATE_URL);
+      setCopyStatus("Link copied. Paste it into Decky’s Install Plugin from URL.");
+    } catch {
+      setCopyStatus("Could not copy the link. You can use the URL shown below.");
+    }
+  };
+
+  const row = DFL.PanelSectionRow;
+  return SP_REACT.createElement(DFL.PanelSection, { title: "Update" },
+    SP_REACT.createElement(row, null,
+      SP_REACT.createElement(DFL.ButtonItem, { layout: "below", onClick: check, disabled: checking },
+        checking ? "Checking for updates…" : "Check for updates")),
+    update && SP_REACT.createElement(row, null,
+      SP_REACT.createElement("div", null, "error" in update ? update.error : update.available
+        ? `Version ${update.latest} is available. Installed: ${update.installed}.`
+        : `Version ${update.installed} is up to date.`)),
+    update && "available" in update && update.available && SP_REACT.createElement(SP_REACT.Fragment, null,
+      SP_REACT.createElement(row, null,
+        SP_REACT.createElement(DFL.ButtonItem, { layout: "below", onClick: copyLink }, "Copy install link")),
+      SP_REACT.createElement(row, null,
+        SP_REACT.createElement("div", { style: { overflowWrap: "anywhere", userSelect: "text" } }, UPDATE_URL)),
+      copyStatus && SP_REACT.createElement(row, null, SP_REACT.createElement("div", null, copyStatus))));
+};
+
 const Content = () => {
     const [logsDir, setLogsDirState] = SP_REACT.useState("");
     const [status, setStatus] = SP_REACT.useState("");
     const [loading, setLoading] = SP_REACT.useState(true);
     const [notificationsEnabled, setNotificationsEnabledState] = SP_REACT.useState(true);
-    SP_REACT.useEffect(() => {
-        // Listen for toast events emitted from the Python backend
-        const handler = (message) => {
-            toaster.toast({ title: "Super Deck Logs", body: message });
-        };
-        addEventListener("super_deck_logs_toast", handler);
-        return () => removeEventListener("super_deck_logs_toast", handler);
-    }, []);
     SP_REACT.useEffect(() => {
         const loadSettings = async () => {
             try {
@@ -290,16 +333,46 @@ const Content = () => {
                     SP_REACT.createElement(FaFolder, { style: { marginRight: "8px" } }),
                     "Select Folder")),
             SP_REACT.createElement(DFL.PanelSectionRow, null,
-                SP_REACT.createElement(DFL.ToggleField, { label: "Notifications", description: "Show toast when a log is created or ended", checked: notificationsEnabled, onChange: handleToggleNotifications })),
+                SP_REACT.createElement(DFL.ToggleField, { label: "Notifications", description: "Show alerts for log activity and plugin updates", checked: notificationsEnabled, onChange: handleToggleNotifications })),
             status !== "" && (SP_REACT.createElement(DFL.PanelSectionRow, null,
-                SP_REACT.createElement("div", { style: { fontSize: "12px", textAlign: "center" } }, status))))));
+                SP_REACT.createElement("div", { style: { fontSize: "12px", textAlign: "center" } }, status)))),
+        SP_REACT.createElement(UpdatePanel, null)));
 };
 var index = definePlugin(() => {
+    const toastListener = addEventListener("super_deck_logs_toast", (message) => {
+        toaster.toast({ title: "Super Deck Logs", body: message });
+    });
+
+    let mounted = true;
+    let notifiedVersion;
+    const notifyAboutUpdate = async () => {
+      try {
+        const update = await checkForUpdate();
+        if ("available" in update && update.available && update.latest !== notifiedVersion &&
+            await getNotificationsEnabled() && mounted) {
+          notifiedVersion = update.latest;
+          toaster.toast({
+            title: "Super Deck Logs",
+            body: `Version ${update.latest} is available. Open Update in the plugin for the install link.`,
+          });
+        }
+      } catch (error) {
+        console.warn("Could not check for a Super Deck Logs update:", error);
+      }
+    };
+    void notifyAboutUpdate();
+    const updateTimer = setInterval(notifyAboutUpdate, UPDATE_INTERVAL_MS);
+
     return {
         name: "Super Deck Logs",
         title: SP_REACT.createElement("div", null, "Super Deck Logs"),
         icon: SP_REACT.createElement(FaFolder, null),
         content: SP_REACT.createElement(Content, null),
+        onDismount() {
+            mounted = false;
+            clearInterval(updateTimer);
+            removeEventListener("super_deck_logs_toast", toastListener);
+        },
     };
 });
 

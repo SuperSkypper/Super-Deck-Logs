@@ -11,9 +11,14 @@ from pathlib import Path
 from datetime import datetime
 
 try:
-    import decky_plugin
+    import decky
 except ImportError:
-    decky_plugin = None  # type: ignore[assignment]
+    try:
+        import decky_plugin as decky
+    except ImportError:
+        decky = None  # type: ignore[assignment]
+
+if decky is None:
     import logging
 
     logger = logging.getLogger("Super Deck Logs")
@@ -23,20 +28,20 @@ except ImportError:
         handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
         logger.addHandler(handler)
 else:
-    logger = decky_plugin.logger
+    logger = decky.logger
 
 # Determine paths respecting Decky environment (where the backend runs as root)
 DECK_HOME = Path(
     os.environ.get("DECKY_USER_HOME")
-    or (decky_plugin.DECKY_USER_HOME if decky_plugin and hasattr(decky_plugin, "DECKY_USER_HOME") else None)
+    or (decky.DECKY_USER_HOME if decky and hasattr(decky, "DECKY_USER_HOME") else None)
     or "/home/deck"
 )
 PLUGIN_DIR = Path(
-    (decky_plugin.DECKY_PLUGIN_DIR if decky_plugin and hasattr(decky_plugin, "DECKY_PLUGIN_DIR") else None)
+    (decky.DECKY_PLUGIN_DIR if decky and hasattr(decky, "DECKY_PLUGIN_DIR") else None)
     or (DECK_HOME / "homebrew" / "plugins" / "Super Deck Logs")
 )
 CONFIG_FILE = Path(
-    (decky_plugin.DECKY_PLUGIN_SETTINGS_DIR if decky_plugin and hasattr(decky_plugin, "DECKY_PLUGIN_SETTINGS_DIR") else None)
+    (decky.DECKY_PLUGIN_SETTINGS_DIR if decky and hasattr(decky, "DECKY_PLUGIN_SETTINGS_DIR") else None)
     or PLUGIN_DIR
 ) / "config.json"
 SESSION_FILE = CONFIG_FILE.with_name("active-session.json")
@@ -47,6 +52,11 @@ DEFAULT_GAMELOGS_DIR = PLUGIN_DIR / "gamelogs"
 
 # Steam root path where libraryfolders.vdf lives
 STEAM_ROOT = DECK_HOME / ".local" / "share" / "Steam"
+
+LATEST_RELEASE_API = "https://api.github.com/repos/SuperSkypper/Super-Deck-Logs/releases/latest"
+RELEASE_ASSET = "Super-Deck-Logs.zip"
+VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +333,33 @@ class Plugin:
     # Frontend-facing API (called via Decky RPC)
     # -----------------------------------------------------------------------
 
+    async def check_for_update(self) -> dict:
+        """Compare the installed version against the latest installable stable release."""
+        def fetch_latest() -> str:
+            request = urllib.request.Request(
+                LATEST_RELEASE_API,
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "Super-Deck-Logs"},
+            )
+            with urllib.request.urlopen(request, timeout=8, context=_SSL_CONTEXT) as response:
+                release = json.load(response)
+            version = release.get("tag_name", "")
+            if not VERSION_PATTERN.fullmatch(version) or not any(
+                asset.get("name") == RELEASE_ASSET for asset in release.get("assets", [])
+            ):
+                raise ValueError("Latest release has no compatible version or ZIP")
+            return version
+
+        try:
+            installed = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
+            if not VERSION_PATTERN.fullmatch(installed):
+                raise ValueError("Invalid installed version")
+            latest = await asyncio.to_thread(fetch_latest)
+            available = tuple(map(int, latest.split("."))) > tuple(map(int, installed.split(".")))
+            return {"installed": installed, "latest": latest, "available": available}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            logger.warning(f"Could not check for a plugin update: {error}")
+            return {"error": "Could not check for updates."}
+
     async def get_notifications_enabled(self) -> bool:
         """Returns whether notifications are enabled."""
         config = _load_config()
@@ -526,12 +563,12 @@ class Plugin:
         config = _load_config()
         if not config.get("notifications_enabled", True):
             return
-        if decky_plugin is None:
-            logger.info(f"Skipping toast notification because decky_plugin is unavailable: {message}")
+        if decky is None:
+            logger.info(f"Skipping toast notification because decky is unavailable: {message}")
             return
         try:
             logger.info(f"Emitting toast notification: {message}")
-            await decky_plugin.emit("super_deck_logs_toast", message)
+            await decky.emit("super_deck_logs_toast", message)
         except Exception as e:
             logger.warning(f"Could not emit toast event: {e}")
 

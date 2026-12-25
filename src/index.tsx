@@ -15,6 +15,14 @@ import { callable, definePlugin, toaster, addEventListener, removeEventListener 
 import React, { useEffect, useRef, useState } from "react";
 import { FaFolder, FaChevronLeft, FaHome } from "react-icons/fa";
 
+type UpdateStatus =
+  | { installed: string; latest: string; available: boolean }
+  | { error: string };
+
+const UPDATE_URL = "https://github.com/SuperSkypper/Super-Deck-Logs/releases/latest/download/Super-Deck-Logs.zip";
+const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const checkForUpdate = callable<[], UpdateStatus>("check_for_update");
+
 const getLogsDir = callable<[], string>("get_logs_dir");
 const setLogsDir = callable<[{ path: string }], { success: boolean; path?: string; error?: string }>("set_logs_dir");
 const listDirectory = callable<[{ path: string }], { success: boolean; dirs?: string[]; parent?: string | null; current?: string; error?: string }>(
@@ -203,20 +211,70 @@ const DirectoryPickerModal: React.FC<DirectoryPickerModalProps> = ({ startPath, 
   );
 };
 
+const UpdatePanel = () => {
+  const [update, setUpdate] = useState<UpdateStatus | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [copyStatus, setCopyStatus] = useState("");
+
+  const check = async () => {
+    setChecking(true);
+    setCopyStatus("");
+    try {
+      setUpdate(await checkForUpdate());
+    } catch {
+      setUpdate({ error: "Could not check for updates." });
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    void check();
+  }, []);
+
+  const copyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(UPDATE_URL);
+      setCopyStatus("Link copied. Paste it into Decky’s Install Plugin from URL.");
+    } catch {
+      setCopyStatus("Could not copy the link. You can use the URL shown below.");
+    }
+  };
+
+  return (
+    <PanelSection title="Update">
+      <PanelSectionRow>
+        <ButtonItem layout="below" onClick={check} disabled={checking}>
+          {checking ? "Checking for updates…" : "Check for updates"}
+        </ButtonItem>
+      </PanelSectionRow>
+      {update && (
+        <PanelSectionRow>
+          <div>{"error" in update ? update.error : update.available
+            ? `Version ${update.latest} is available. Installed: ${update.installed}.`
+            : `Version ${update.installed} is up to date.`}</div>
+        </PanelSectionRow>
+      )}
+      {update && "available" in update && update.available && (
+        <>
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={copyLink}>Copy install link</ButtonItem>
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <div style={{ overflowWrap: "anywhere", userSelect: "text" }}>{UPDATE_URL}</div>
+          </PanelSectionRow>
+          {copyStatus && <PanelSectionRow><div>{copyStatus}</div></PanelSectionRow>}
+        </>
+      )}
+    </PanelSection>
+  );
+};
+
 const Content = () => {
   const [logsDir, setLogsDirState] = useState<string>("");
   const [status, setStatus] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(true);
   const [notificationsEnabled, setNotificationsEnabledState] = useState<boolean>(true);
-
-  useEffect(() => {
-    // Listen for toast events emitted from the Python backend
-    const handler = (message: string) => {
-      toaster.toast({ title: "Super Deck Logs", body: message });
-    };
-    addEventListener("super_deck_logs_toast", handler);
-    return () => removeEventListener("super_deck_logs_toast", handler);
-  }, []);
 
   useEffect(() => {
     const loadSettings = async () => {
@@ -304,7 +362,7 @@ const Content = () => {
         <PanelSectionRow>
           <ToggleField
             label="Notifications"
-            description="Show toast when a log is created or ended"
+            description="Show alerts for log activity and plugin updates"
             checked={notificationsEnabled}
             onChange={handleToggleNotifications}
           />
@@ -316,16 +374,45 @@ const Content = () => {
           </PanelSectionRow>
         )}
       </PanelSection>
-
+      <UpdatePanel />
     </>
   );
 };
 
 export default definePlugin(() => {
+  const toastListener = addEventListener<[message: string]>("super_deck_logs_toast", (message) => {
+    toaster.toast({ title: "Super Deck Logs", body: message });
+  });
+
+  let mounted = true;
+  let notifiedVersion: string | undefined;
+  const notifyAboutUpdate = async () => {
+    try {
+      const update = await checkForUpdate();
+      if ("available" in update && update.available && update.latest !== notifiedVersion &&
+          await getNotificationsEnabled() && mounted) {
+        notifiedVersion = update.latest;
+        toaster.toast({
+          title: "Super Deck Logs",
+          body: `Version ${update.latest} is available. Open Update in the plugin for the install link.`,
+        });
+      }
+    } catch (error) {
+      console.warn("Could not check for a Super Deck Logs update:", error);
+    }
+  };
+  void notifyAboutUpdate();
+  const updateTimer = setInterval(notifyAboutUpdate, UPDATE_INTERVAL_MS);
+
   return {
     name: "Super Deck Logs",
     title: <div>Super Deck Logs</div>,
     icon: <FaFolder />,
     content: <Content />,
+    onDismount() {
+      mounted = false;
+      clearInterval(updateTimer);
+      removeEventListener("super_deck_logs_toast", toastListener);
+    },
   };
 });
