@@ -1,0 +1,7 @@
+config.json
+active-session.json
+gamelogs/
+__pycache__/
+node_modules/
+dist/*.map
+*.zip
