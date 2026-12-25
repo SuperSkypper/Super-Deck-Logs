@@ -21,7 +21,7 @@ const listDirectory = callable<[{ path: string }], { success: boolean; dirs?: st
   "list_directory"
 );
 const getNotificationsEnabled = callable<[], boolean>("get_notifications_enabled");
-const setNotificationsEnabled = callable<[{ enabled: boolean }], { success: boolean; error?: string }>("set_notifications_enabled");
+const setNotificationsEnabled = callable<[{ enabled: boolean }], { success: boolean }>("set_notifications_enabled");
 
 const HOME_PATH = "/home/deck";
 
@@ -212,10 +212,10 @@ const Content = () => {
   useEffect(() => {
     // Listen for toast events emitted from the Python backend
     const handler = (message: string) => {
-      toaster.toast({ title: "Super Deck Logs", body: message });
+      toaster.toast({ title: "DeckyRunner", body: message });
     };
-    addEventListener("super_deck_logs_toast", handler);
-    return () => removeEventListener("super_deck_logs_toast", handler);
+    addEventListener("deckyrunner_toast", handler);
+    return () => removeEventListener("deckyrunner_toast", handler);
   }, []);
 
   useEffect(() => {
@@ -237,29 +237,19 @@ const Content = () => {
   }, []);
 
   const handleSelectPath = async (path: string) => {
-    try {
-      const result = await setLogsDir({ path });
-      if (!result.success || !result.path) {
-        throw new Error(result.error || "Could not save the log folder.");
-      }
-      setLogsDirState(result.path);
-      setStatus("Log folder updated.");
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Could not save the log folder.");
+    const res = await setLogsDir({ path });
+    if (res.success && res.path) {
+      setLogsDirState(res.path);
+      setStatus("? Logs directory updated!");
+    } else {
+      setStatus(`? Error: ${res.error}`);
     }
+    setTimeout(() => setStatus(""), 3000);
   };
 
   const handleToggleNotifications = async (enabled: boolean) => {
-    try {
-      const result = await setNotificationsEnabled({ enabled });
-      if (!result.success) {
-        throw new Error(result.error || "Could not save the notification setting.");
-      }
-      setNotificationsEnabledState(enabled);
-      setStatus("");
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Could not save the notification setting.");
-    }
+    setNotificationsEnabledState(enabled);
+    await setNotificationsEnabled({ enabled });
   };
 
   const openDirectoryPicker = () => {
@@ -323,8 +313,8 @@ const Content = () => {
 
 export default definePlugin(() => {
   return {
-    name: "Super Deck Logs",
-    title: <div>Super Deck Logs</div>,
+    name: "DeckyRunner",
+    title: <div>DeckyRunner</div>,
     icon: <FaFolder />,
     content: <Content />,
   };

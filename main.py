@@ -4,8 +4,6 @@ import ssl
 import json
 import asyncio
 import subprocess
-import tempfile
-import stat
 import urllib.request
 from pathlib import Path
 from datetime import datetime
@@ -16,7 +14,7 @@ except ImportError:
     decky_plugin = None  # type: ignore[assignment]
     import logging
 
-    logger = logging.getLogger("Super Deck Logs")
+    logger = logging.getLogger("DeckyRunner")
     logger.setLevel(logging.INFO)
     if not logger.hasHandlers():
         handler = logging.StreamHandler()
@@ -33,13 +31,12 @@ DECK_HOME = Path(
 )
 PLUGIN_DIR = Path(
     (decky_plugin.DECKY_PLUGIN_DIR if decky_plugin and hasattr(decky_plugin, "DECKY_PLUGIN_DIR") else None)
-    or (DECK_HOME / "homebrew" / "plugins" / "Super Deck Logs")
+    or (DECK_HOME / "homebrew" / "plugins" / "DeckyRunner")
 )
 CONFIG_FILE = Path(
     (decky_plugin.DECKY_PLUGIN_SETTINGS_DIR if decky_plugin and hasattr(decky_plugin, "DECKY_PLUGIN_SETTINGS_DIR") else None)
     or PLUGIN_DIR
 ) / "config.json"
-SESSION_FILE = CONFIG_FILE.with_name("active-session.json")
 LOGTEXT_FILE = PLUGIN_DIR / "Log_Template.md"
 
 # Default log directory â€” can be overridden via config.json
@@ -111,54 +108,12 @@ def _load_config() -> dict:
     return {}
 
 
-def _write_atomic(path: Path, content: str, mode: int = 0o600):
-    existing = path.stat() if path.exists() else None
-    temporary_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", dir=path.parent, encoding="utf-8", newline="", delete=False
-        ) as temporary:
-            temporary_path = Path(temporary.name)
-            temporary.write(content)
-        if existing and hasattr(os, "chown"):
-            temporary_stat = temporary_path.stat()
-            if (temporary_stat.st_uid, temporary_stat.st_gid) != (existing.st_uid, existing.st_gid):
-                os.chown(temporary_path, existing.st_uid, existing.st_gid)
-        temporary_path.chmod(stat.S_IMODE(existing.st_mode) if existing else mode)
-        temporary_path.replace(path)
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
-
-
 def _save_config(config: dict):
-    """Persist plugin config or propagate the write failure to the caller."""
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _write_atomic(CONFIG_FILE, json.dumps(config, indent=2))
-
-
-def _migrate_legacy_settings():
-    if CONFIG_FILE.exists():
-        return
-
-    legacy_settings = CONFIG_FILE.parent.with_name("DeckyRunner")
-    legacy_config = legacy_settings / CONFIG_FILE.name
+    """Persists plugin config to disk."""
     try:
-        config = json.loads(legacy_config.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return
-    except (OSError, ValueError) as error:
-        logger.warning(f"Could not read legacy settings: {error}")
-        return
-
-    try:
-        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        legacy_session = legacy_settings / SESSION_FILE.name
-        if legacy_session.is_file() and not SESSION_FILE.exists():
-            _write_atomic(SESSION_FILE, legacy_session.read_text(encoding="utf-8"))
-        _save_config(config)
-    except OSError as error:
-        logger.warning(f"Could not migrate legacy settings: {error}")
+        CONFIG_FILE.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    except Exception as e:
+        logger.error(f"Error saving config: {e}")
 
 
 def _get_log_template(date_start: str) -> str:
@@ -233,7 +188,7 @@ async def _get_release_year(app_id: str) -> str | None:
     def fetch_json() -> dict:
         request = urllib.request.Request(
             url,
-            headers={"User-Agent": "Super-Deck-Logs/1.0"},
+            headers={"User-Agent": "DeckyRunner/1.0"},
         )
         with urllib.request.urlopen(request, timeout=5, context=_SSL_CONTEXT) as response:
             return json.loads(response.read().decode("utf-8"))
@@ -270,12 +225,9 @@ async def _get_release_year(app_id: str) -> str | None:
         year = year_match.group(0) if year_match else None
 
         # Persist to cache so we don't hit the API again for this game
-        config = _load_config()
-        config.setdefault("release_year_cache", {})[app_id] = year
-        try:
-            _save_config(config)
-        except OSError as e:
-            logger.warning(f"Could not cache release year for {app_id}: {e}")
+        cache[app_id] = year
+        config["release_year_cache"] = cache
+        _save_config(config)
 
         return year
     except Exception as e:
@@ -300,24 +252,18 @@ class Plugin:
     async def _main(self):
         PLUGIN_DIR.mkdir(parents=True, exist_ok=True)
 
-        _migrate_legacy_settings()
-
         # Load persisted log directory (falls back to default if not set)
         config = _load_config()
         self._gamelogs_dir = Path(config.get("logs_dir", DEFAULT_GAMELOGS_DIR))
-        self._restore_session()
+        self._gamelogs_dir.mkdir(parents=True, exist_ok=True)
 
         self._task = asyncio.create_task(self._monitor_game_lifecycle())
-        logger.info(f"Super Deck Logs ready. Logs at {self._gamelogs_dir}")
+        logger.info(f"DeckyRunner ready. Logs at {self._gamelogs_dir}")
 
     async def _unload(self):
         if self._task:
             self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-        logger.info("Super Deck Logs plugin unloaded")
+        logger.info("DeckyRunner plugin unloaded")
 
     # -----------------------------------------------------------------------
     # Frontend-facing API (called via Decky RPC)
@@ -354,17 +300,15 @@ class Plugin:
             if isinstance(path, dict):
                 path = path.get("path", "")
 
-            if not path.strip():
-                raise ValueError("Choose a log folder.")
-
             new_path = Path(path).expanduser().resolve()
             new_path.mkdir(parents=True, exist_ok=True)
+
+            self._gamelogs_dir = new_path
 
             config = _load_config()
             config["logs_dir"] = str(new_path)
             _save_config(config)
 
-            self._gamelogs_dir = new_path
             logger.info(f"Log directory updated to: {new_path}")
             return {"success": True, "path": str(new_path)}
         except Exception as e:
@@ -408,37 +352,23 @@ class Plugin:
     # Game monitoring loop
     # -----------------------------------------------------------------------
 
-    def _restore_session(self):
-        try:
-            session = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
-            log_file = Path(session["log_file"])
-            game_id = session["game_id"]
-            if not log_file.is_absolute() or log_file.suffix != ".md" or not game_id.isdigit():
-                raise ValueError("Invalid session record")
-            if log_file.is_file():
-                self.current_game_id = game_id
-                self.current_log_file = log_file
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
-            logger.warning(f"Could not restore active session: {e}")
-
     async def _monitor_game_lifecycle(self):
         while True:
             try:
-                await self._update_session()
+                running = self._get_running_game()
+
+                if running and running["id"] != self.current_game_id:
+                    self.current_game_id = running["id"]
+                    await self._on_game_start(running["id"], running["name"])
+
+                elif not running and self.current_game_id:
+                    await self._on_game_end()
+                    self.current_game_id = None
+
             except Exception as e:
                 logger.error(f"Error in monitoring loop: {e}")
 
             await asyncio.sleep(3)
-
-    async def _update_session(self):
-        running = await asyncio.to_thread(self._get_running_game)
-        if self.current_game_id and (not running or running["id"] != self.current_game_id):
-            await self._on_game_end()
-
-        if running and not self.current_game_id:
-            await self._on_game_start(running["id"], running["name"])
 
     # -----------------------------------------------------------------------
     # Game detection
@@ -466,9 +396,11 @@ class Plugin:
 
         Returns {"id": str, "name": str} or None when no game is running.
         """
-        result = subprocess.run(
-            ["ps", "aux"], capture_output=True, text=True, check=True, timeout=5
-        )
+        try:
+            result = subprocess.run(["ps", "aux"], capture_output=True, text=True)
+        except Exception as e:
+            logger.error(f"Error checking running game: {e}")
+            return None
 
         for line in result.stdout.splitlines():
             if "reaper" not in line or "SteamLaunch" not in line:
@@ -531,7 +463,7 @@ class Plugin:
             return
         try:
             logger.info(f"Emitting toast notification: {message}")
-            await decky_plugin.emit("super_deck_logs_toast", message)
+            await decky_plugin.emit("deckyrunner_toast", message)
         except Exception as e:
             logger.warning(f"Could not emit toast event: {e}")
 
@@ -544,50 +476,63 @@ class Plugin:
         safe_name = self._sanitize_name(game_name)
         year = await _get_release_year(game_id)
         year_suffix = f" ({year})" if year else ""
-        stem = f"{{{timestamp}}} {safe_name}{year_suffix} {{SD}}"
-        self._gamelogs_dir.mkdir(parents=True, exist_ok=True)
-        log_file = (self._gamelogs_dir / f"{stem}.md").absolute()
-        suffix = 2
-        while log_file.exists():
-            log_file = log_file.with_name(f"{stem} ({suffix}).md")
-            suffix += 1
+        filename = f"{{{timestamp}}} {safe_name}{year_suffix} {{SD}}.md"
+
+        # The configured folder may have been removed or unmounted since the
+        # plugin started, so recreate it before writing. Without this the
+        # write fails and no log is produced at all.
+        try:
+            self._gamelogs_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            logger.error(f"Could not create log directory {self._gamelogs_dir}: {e}")
+            self.current_log_file = None
+            return
+
+        self.current_log_file = self._gamelogs_dir / filename
 
         content = _get_log_template(datetime_str)
-        SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _write_atomic(SESSION_FILE, json.dumps({"game_id": game_id, "log_file": str(log_file)}))
-        _write_atomic(log_file, content, mode=0o644)
-        self.current_game_id = game_id
-        self.current_log_file = log_file
+        try:
+            self.current_log_file.write_text(content, encoding="utf-8")
+        except Exception as e:
+            logger.error(f"Could not write log file {self.current_log_file}: {e}")
+            self.current_log_file = None
+            return
         await self._send_notification("Log Created")
-        logger.info(f"Game started: {game_id} ({game_name}) | Log: {log_file.name}")
+        logger.info(f"Game started: {game_id} ({game_name}) | Log: {filename}")
 
     async def _on_game_end(self):
-        """Close the active note and clear its persisted session."""
-        log_file = self.current_log_file
-        if log_file is None:
-            raise RuntimeError("Active game has no associated log")
+        """Fills in the End field when a game session ends."""
+        datetime_str = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
 
-        ended = False
+        # Only ever update the file this session created and opened itself.
+        # The previous fallback picked the last *.md in the folder and wrote
+        # the End into it, which silently overwrote an unrelated
+        # historical log whenever the session reference was lost (e.g. the
+        # plugin reloaded mid-session). Never write to a file we did not
+        # create in this session.
+        if not self.current_log_file:
+            logger.warning("Game ended but no log file belongs to this session; nothing to update")
+            return
+
+        if not self.current_log_file.exists():
+            logger.warning(
+                f"Session log disappeared before game end: {self.current_log_file.name}; nothing to update"
+            )
+            self.current_log_file = None
+            return
+
         try:
-            with log_file.open(encoding="utf-8", newline="") as source:
-                content = source.read()
-        except FileNotFoundError:
-            logger.warning(f"Session log disappeared before game end: {log_file}")
-        else:
-            frontmatter = re.match(r"^---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|$)", content, re.M | re.S)
-            if frontmatter:
-                datetime_str = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-                updated, count = re.subn(
-                    r"^End:[ \t]*(?=\r?$)", f"End: {datetime_str}", frontmatter[1],
-                    count=1, flags=re.M,
-                )
-                if count:
-                    _write_atomic(log_file, content[:frontmatter.start(1)] + updated + content[frontmatter.end(1):])
-                    ended = True
+            content = self.current_log_file.read_text(encoding="utf-8")
+        except Exception as e:
+            logger.error(f"Could not read session log {self.current_log_file.name}: {e}")
+            self.current_log_file = None
+            return
 
-        SESSION_FILE.unlink(missing_ok=True)
+        updated = "\n".join(
+            f"End: {datetime_str}" if line.startswith("End:") else line
+            for line in content.splitlines()
+        )
+        self.current_log_file.write_text(updated, encoding="utf-8")
+        await self._send_notification("Log Ended")
+        logger.info(f"Game ended. Log updated: {self.current_log_file.name}")
         self.current_log_file = None
-        self.current_game_id = None
-        if ended:
-            await self._send_notification("Log Ended")
-            logger.info(f"Game ended. Log updated: {log_file.name}")

@@ -1,5 +1,5 @@
 {
-    "name": "Super Deck Logs",
+    "name": "DeckyRunner",
     "author": "@SuperSkypper",
     "version": "1.0.0",
     "description": "Monitors game sessions and generates Markdown logs for Obsidian.",
