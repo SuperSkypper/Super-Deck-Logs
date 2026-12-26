@@ -121,7 +121,11 @@ def _load_config() -> dict:
     return {}
 
 
-def _write_atomic(path: Path, content: str, mode: int = 0o600):
+class NoteChanged(Exception):
+    pass
+
+
+def _write_atomic(path: Path, content: str, mode: int = 0o600, *, expected=None, owner=None):
     existing = path.stat() if path.exists() else None
     temporary_path = None
     try:
@@ -134,7 +138,11 @@ def _write_atomic(path: Path, content: str, mode: int = 0o600):
             temporary_stat = temporary_path.stat()
             if (temporary_stat.st_uid, temporary_stat.st_gid) != (existing.st_uid, existing.st_gid):
                 os.chown(temporary_path, existing.st_uid, existing.st_gid)
+        if owner is not None and hasattr(os, "chown") and os.geteuid() == 0:
+            os.chown(temporary_path, owner.st_uid, owner.st_gid)
         temporary_path.chmod(stat.S_IMODE(existing.st_mode) if existing else mode)
+        if expected is not None and path.read_bytes() != expected:
+            raise NoteChanged
         temporary_path.replace(path)
     finally:
         if temporary_path is not None:
@@ -297,6 +305,78 @@ async def _get_release_year(app_id: str) -> str | None:
 # Plugin
 # ---------------------------------------------------------------------------
 
+def deck_user():
+    import pwd
+    account = pwd.getpwuid(DECK_HOME.stat().st_uid)
+    runtime = f"/run/user/{account.pw_uid}"
+    options = {
+        "env": {
+            "HOME": str(DECK_HOME), "USER": account.pw_name, "PATH": "/usr/bin:/bin",
+            "XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+        },
+        "cwd": str(DECK_HOME),
+    }
+    effective_uid = os.geteuid()
+    if effective_uid == 0 and account.pw_uid != 0:
+        options.update(user=account.pw_uid, group=account.pw_gid,
+                       extra_groups=os.getgrouplist(account.pw_name, account.pw_gid))
+    elif effective_uid != account.pw_uid:
+        raise RuntimeError("Folder access must run as the Steam Deck session user.")
+    return options
+
+
+def folder_path(path):
+    if not isinstance(path, str) or not Path(path).is_absolute() or "\0" in path:
+        raise ValueError("Choose an absolute folder path.")
+    return Path(path)
+
+
+def inspect_folder(path):
+    directory = path.resolve()
+    parent = str(directory.parent) if directory.parent != directory else None
+    try:
+        dirs = sorted(entry.name for entry in directory.iterdir() if entry.is_dir())
+    except FileNotFoundError:
+        return {
+            "success": False,
+            "parent": parent,
+            "missing": True,
+            "error": "Folder not found. Choose Create and Select to create it.",
+        }
+    except (OSError, RuntimeError):
+        return {"success": False, "parent": parent, "error": "Could not open this folder."}
+    return {"success": True, "dirs": dirs, "parent": parent, "current": str(directory)}
+
+
+def check_output_folder(path):
+    result = subprocess.run(["test", "-d", str(path), "-a", "-w", str(path), "-a", "-x", str(path)],
+                            **deck_user(), timeout=5)
+    if result.returncode:
+        raise RuntimeError("Choose a folder the Steam Deck user can write to.")
+
+
+def prepare_output_folder(path, create=False):
+    if create:
+        subprocess.run(["mkdir", "-p", "--", str(path)], **deck_user(), capture_output=True,
+                       check=True, timeout=5)
+    check_output_folder(path)
+
+
+def create_child_folder(parent, name):
+    if not isinstance(name, str):
+        raise ValueError("Enter a folder name.")
+    name = name.strip()
+    if not name or name in (".", "..") or any(ord(char) < 32 or char in "/\\" for char in name):
+        raise ValueError("Enter a folder name without slashes.")
+    path = parent / name
+    result = subprocess.run(["mkdir", "--", str(path)], **deck_user(), capture_output=True, timeout=5)
+    if result.returncode:
+        if path.exists() or path.is_symlink():
+            raise ValueError("A file or folder with that name already exists.")
+        raise RuntimeError("Could not create the folder. Check that this location is writable.")
+    return str(path)
+
+
 class Plugin:
     current_game_id: str | None = None
     current_log_file: Path | None = None
@@ -342,9 +422,12 @@ class Plugin:
             )
             with urllib.request.urlopen(request, timeout=8, context=_SSL_CONTEXT) as response:
                 release = json.load(response)
+            if release.get("draft") or release.get("prerelease"):
+                raise ValueError("Expected a stable release")
             version = release.get("tag_name", "")
             if not VERSION_PATTERN.fullmatch(version) or not any(
-                asset.get("name") == RELEASE_ASSET for asset in release.get("assets", [])
+                asset.get("name") == RELEASE_ASSET and asset.get("state") == "uploaded"
+                and asset.get("size", 0) > 0 for asset in release.get("assets", [])
             ):
                 raise ValueError("Latest release has no compatible version or ZIP")
             return version
@@ -382,68 +465,43 @@ class Plugin:
         """Returns the current log directory path as a string."""
         return str(self._gamelogs_dir)
 
-    async def set_logs_dir(self, path: str | dict) -> dict:
-        """
-        Updates the log directory. Creates the folder if it doesn't exist.
-        Returns {"success": True, "path": str} or {"success": False, "error": str}.
-        """
+    async def list_directory(self, path):
         try:
             if isinstance(path, dict):
-                path = path.get("path", "")
+                path = path.get("path")
+            return await asyncio.to_thread(inspect_folder, folder_path(path))
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning("Could not list log folders: %s", error)
+            return {"success": False, "error": "Could not open this folder. Choose another folder."}
 
-            if not path.strip():
-                raise ValueError("Choose a log folder.")
+    async def create_log_folder(self, request):
+        try:
+            if not isinstance(request, dict):
+                raise ValueError("Choose a parent folder and enter a folder name.")
+            parent = folder_path(request.get("parent"))
+            path = await asyncio.to_thread(create_child_folder, parent, request.get("name"))
+            return {"path": path}
+        except (ValueError, RuntimeError) as error:
+            return {"error": str(error)}
+        except (OSError, subprocess.SubprocessError):
+            return {"error": "Could not create the folder. Check that this location is writable."}
 
-            new_path = Path(path).expanduser().resolve()
-            new_path.mkdir(parents=True, exist_ok=True)
+    async def get_home(self):
+        return str(DECK_HOME)
 
+    async def set_logs_dir(self, path):
+        try:
+            create = isinstance(path, dict) and path.get("create") is True
+            folder = folder_path(path.get("path") if isinstance(path, dict) else path).resolve()
+            await asyncio.to_thread(prepare_output_folder, folder, create)
             config = _load_config()
-            config["logs_dir"] = str(new_path)
+            config["logs_dir"] = str(folder)
             _save_config(config)
-
-            self._gamelogs_dir = new_path
-            logger.info(f"Log directory updated to: {new_path}")
-            return {"success": True, "path": str(new_path)}
-        except Exception as e:
-            logger.error(f"Error setting log directory: {e}")
-            return {"success": False, "error": str(e)}
-
-    async def list_directory(self, path: str | dict) -> dict:
-        """
-        Lists the subdirectories in the given path.
-        Returns {"success": True, "dirs": [...], "parent": str} or {"success": False, "error": str}.
-        """
-        try:
-            if isinstance(path, dict):
-                path = path.get("path", "")
-
-            dir_path = Path(path).expanduser().resolve()
-            
-            if not dir_path.exists():
-                return {"success": False, "error": f"Path does not exist: {path}"}
-            
-            if not dir_path.is_dir():
-                return {"success": False, "error": f"Path is not a directory: {path}"}
-            
-            # Get subdirectories
-            dirs = sorted([d.name for d in dir_path.iterdir() if d.is_dir()])
-            
-            # Get parent path
-            parent = str(dir_path.parent) if dir_path.parent != dir_path else None
-            
-            return {
-                "success": True,
-                "dirs": dirs,
-                "parent": parent,
-                "current": str(dir_path),
-            }
-        except Exception as e:
-            logger.error(f"Error listing directory {path}: {e}")
-            return {"success": False, "error": str(e)}
-
-    # -----------------------------------------------------------------------
-    # Game monitoring loop
-    # -----------------------------------------------------------------------
+            self._gamelogs_dir = folder
+            return {"success": True, "path": str(folder)}
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            logger.warning("Could not save log folder")
+            return {"success": False, "error": "Could not save this folder. Choose a writable location."}
 
     def _restore_session(self):
         try:
@@ -592,7 +650,7 @@ class Plugin:
         content = _get_log_template(datetime_str)
         SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
         _write_atomic(SESSION_FILE, json.dumps({"game_id": game_id, "log_file": str(log_file)}))
-        _write_atomic(log_file, content, mode=0o644)
+        _write_atomic(log_file, content, mode=0o644, owner=DECK_HOME.stat() if DECK_HOME.exists() else None)
         self.current_game_id = game_id
         self.current_log_file = log_file
         await self._send_notification("Log Created")
@@ -604,27 +662,35 @@ class Plugin:
         if log_file is None:
             raise RuntimeError("Active game has no associated log")
 
-        ended = False
+        ended_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         try:
-            with log_file.open(encoding="utf-8", newline="") as source:
-                content = source.read()
-        except FileNotFoundError:
-            logger.warning(f"Session log disappeared before game end: {log_file}")
-        else:
-            frontmatter = re.match(r"^---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|$)", content, re.M | re.S)
-            if frontmatter:
-                datetime_str = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-                updated, count = re.subn(
-                    r"^End:[ \t]*(?=\r?$)", f"End: {datetime_str}", frontmatter[1],
-                    count=1, flags=re.M,
-                )
-                if count:
-                    _write_atomic(log_file, content[:frontmatter.start(1)] + updated + content[frontmatter.end(1):])
-                    ended = True
-
+            for attempt in range(3):
+                original = log_file.read_bytes()
+                content = original.decode("utf-8")
+                front = re.match(r"^\ufeff?---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|$)", content, re.M | re.S)
+                if not front:
+                    raise ValueError("Missing frontmatter")
+                field = re.search(r"^End:[ \t]*([^\r\n]*)", front[1], re.M)
+                if not field:
+                    raise ValueError("Missing End field")
+                if field[1].strip():
+                    break
+                at = front.start(1) + field.start()
+                updated = content[:at] + "End: " + ended_at + content[front.start(1) + field.end():]
+                try:
+                    _write_atomic(log_file, updated, expected=original)
+                    await self._send_notification("Log Ended")
+                    break
+                except NoteChanged:
+                    if attempt == 2:
+                        raise
+        except (OSError, ValueError, NoteChanged) as error:
+            # Keep the path and actual end time for recovery, never overwrite a conflicting edit.
+            logger.warning("Could not close %s: %s", log_file, error)
+            pending = SESSION_FILE.with_name("pending-" + os.urandom(8).hex() + ".json")
+            _write_atomic(pending, json.dumps({"game_id": self.current_game_id,
+                                               "log_file": str(log_file), "end": ended_at}))
+            await self._send_notification("Log needs review: " + log_file.name)
         SESSION_FILE.unlink(missing_ok=True)
         self.current_log_file = None
         self.current_game_id = None
-        if ended:
-            await self._send_notification("Log Ended")
-            logger.info(f"Game ended. Log updated: {log_file.name}")

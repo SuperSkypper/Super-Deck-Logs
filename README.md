@@ -13,6 +13,12 @@ The plugin checks for updates when it loads and every six hours while it is acti
 ## Project files
 
 - `main.py` tracks game sessions and writes Markdown.
-- `src/index.tsx` contains the Decky panel source recovered from the original package.
-- `dist/index.js` is the packaged frontend loaded by Decky. The original frontend build configuration was unavailable when this repository was created.
+- `src/index.tsx` contains the Decky panel. The loader bindings, folder picker and update controls live in src/controls.js.
+- `dist/index.js` is the packaged frontend loaded by Decky. Run npm ci then npm run build to regenerate it.
 - `Log_Template.md` defines the default note template.
+
+## Session recovery
+
+If a note cannot be closed safely, its path and original end time are kept in a
+separate pending JSON record in the plugin settings directory. Review the note
+and fill in the missing End field using that timestamp. Later games continue to log.
